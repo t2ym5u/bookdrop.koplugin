@@ -3,6 +3,32 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.0.4] - 2026-12-09
+
+### Security
+- https servers are reached with their certificate and host name checked
+  against KOReader's CA list (tls.lua, a copy of Plugin Manager's). Up to
+  1.0.3, on KOReader builds whose LuaSec does not check by default, the
+  password went to whoever answered (audit 2026-12-08). A server with a
+  self-signed, expired or wrong-name certificate is now refused, with a
+  message saying why (and a date and time hint). Plain http servers work as
+  before.
+- Redirects are never left to LuaSocket, which would send the password on to
+  any host the server names. A download that is redirected is now followed
+  on the same server only (same host and port, or http upgraded to https),
+  never from https to http; a redirect elsewhere is refused with a message.
+  Up to 1.0.3 no redirect was followed at all.
+
+### Added
+- "Trust this server": a server of your own whose certificate cannot be
+  checked (self-signed, or reached by its IP address) is refused by
+  default. After such a refusal (Check now, Test connection), Book Drop
+  offers to trust it: it shows the certificate's SHA-256 fingerprint and,
+  once confirmed, accepts that certificate only, for that server only. If
+  the certificate changes, the connection is refused again. Menu entry
+  "Trusted certificate" to stop trusting it; changing the server address
+  forgets it too.
+
 ## [1.0.3] - 2026-11-26
 
 ### Changed

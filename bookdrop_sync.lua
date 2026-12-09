@@ -5,8 +5,12 @@
 -- inside KOReader and in the end-to-end test driver.
 --
 --   local Sync = lrequire("bookdrop_sync")
---   local s = Sync.new{ http = require("socket.http"), ltn12 = ..., mime = ...,
---                       lfs = ..., socketutil = ... (optional), logger = ... }
+--   local s = Sync.new{ http = require("socket.http"), https = require("ssl.https"),
+--                       tls = <tls.lua>, ltn12 = ..., mime = ..., lfs = ...,
+--                       socketutil = ... (optional), logger = ... }
+--
+-- https servers go through tls.lua (certificate and host name checked);
+-- plain http servers through socket.http, as before.
 --   local result = s:check(cfg, state, progress_cb)
 
 local L -- bookdrop_logic, injected by new()
@@ -19,6 +23,8 @@ local function noop() end
 function Sync.new(deps)
     local o = setmetatable({}, Sync)
     o.http       = assert(deps.http, "http")
+    o.https      = deps.https -- ssl.https; required for https servers
+    o.tls        = deps.tls   -- tls.lua; required for https servers
     o.ltn12      = assert(deps.ltn12, "ltn12")
     o.mime       = assert(deps.mime, "mime")
     o.lfs        = assert(deps.lfs, "lfs")
@@ -41,9 +47,54 @@ function Sync:resetTimeout()
     if self.socketutil then self.socketutil:reset_timeout() end
 end
 
+-- Holds a GET's body back until the status is known: the body of a redirect
+-- must not reach the file. Up to `limit` bytes are kept in memory; past that
+-- the body streams on (a redirect never has one that large).
+local function gateSink(real, limit)
+    local buf, size, passing, ended, end_err = {}, 0, false, false, nil
+    local g = {}
+    function g.sink(chunk, err)
+        if passing then return real(chunk, err) end
+        if chunk == nil then ended, end_err = true, err; return 1 end
+        buf[#buf + 1] = chunk
+        size = size + #chunk
+        if size > limit then
+            passing = true
+            local b = table.concat(buf); buf = nil
+            return real(b)
+        end
+        return 1
+    end
+    function g.streamed() return passing end
+    -- Hands what was held back to the real sink, end of body included.
+    function g.release()
+        if passing then return end
+        passing = true
+        local b = table.concat(buf); buf = nil
+        if b ~= "" then real(b) end
+        if ended then real(nil, end_err) end
+    end
+    return g
+end
+
+-- One HTTP exchange, no redirect followed. https goes through tls.lua.
+-- Returns http.request's results (1, code, headers or nil, err), or raises.
+function Sync:exchange(req, pin)
+    req.redirect = false
+    if L.splitUrl(req.url) == "https" then
+        if not self.https or not self.tls then return nil, "https not available" end
+        -- pin: the server's certificate the owner chose to trust, if any.
+        return self.tls.request(self.https, req, nil, pin)
+    end
+    return self.http.request(req)
+end
+
 -- One request. Returns code (number) or nil, response headers, error string.
 -- Basic auth is sent as our own header: LuaSocket's user/password fields
 -- url-unescape the password, which mangles any password containing "%".
+-- A GET that is redirected is followed here, not by LuaSocket, and only on
+-- the same server, never from https to http (bookdrop_logic.lua,
+-- "Redirects"). Other methods are not redirected.
 function Sync:request(cfg, method, url, opts)
     opts = opts or {}
     local headers = {}
@@ -58,22 +109,48 @@ function Sync:request(cfg, method, url, opts)
         headers["Content-Length"] = tostring(#opts.body)
         source = self.ltn12.source.string(opts.body)
     end
-    local sink_tbl = {}
-    self:setTimeout(opts.block or 15, opts.total or 30)
-    local ok, r1, r2, r3 = pcall(self.http.request, {
-        url     = url,
-        method  = method,
-        headers = headers,
-        source  = source,
-        sink    = opts.sink or self.ltn12.sink.table(sink_tbl),
-        redirect = (method == "GET") and nil or false,
-    })
-    self:resetTimeout()
-    if not ok then return nil, nil, tostring(r1) end
-    -- table form: http.request returns 1, code, headers, status -- or nil, err
-    if r1 == nil then return nil, nil, tostring(r2) end
-    if type(r2) ~= "number" then return nil, nil, tostring(r2) end
-    return r2, r3 or {}, nil, table.concat(sink_tbl)
+    local follow = (method == "GET")
+    for _hop = 0, L.MAX_REDIRECTS do
+        local sink_tbl = {}
+        local gate = follow and opts.sink and gateSink(opts.sink, 64 * 1024) or nil
+        self:setTimeout(opts.block or 15, opts.total or 30)
+        local ok, r1, r2, r3 = pcall(self.exchange, self, {
+            url     = url,
+            method  = method,
+            headers = headers,
+            source  = source,
+            sink    = gate and gate.sink or opts.sink or self.ltn12.sink.table(sink_tbl),
+        }, cfg.trusted_cert)
+        self:resetTimeout()
+        local code, resp_headers, err
+        if not ok then err = tostring(r1)
+        -- table form: http.request returns 1, code, headers, status -- or nil, err
+        elseif r1 == nil then err = tostring(r2)
+        elseif type(r2) ~= "number" then err = tostring(r2)
+        else code, resp_headers = r2, r3 or {} end
+
+        if not (follow and L.isRedirect(code)) then
+            if gate then gate.release() end
+            if not code then return nil, nil, err end
+            return code, resp_headers, nil, table.concat(sink_tbl)
+        end
+        if gate and gate.streamed() then
+            return nil, nil, "redirect with a body too large to skip"
+        end
+        local location = resp_headers.location or resp_headers.Location
+        local target, why = L.redirectTarget(url, location)
+        if not target then
+            self.logger.warn("bookdrop: redirect refused", why)
+            if why == "downgrade" then return nil, nil, "redirect to http refused" end
+            return nil, nil, "redirect without a usable address"
+        end
+        if not L.sameServer(url, target) then
+            self.logger.warn("bookdrop: redirect to another server refused")
+            return nil, nil, "redirect to another server refused"
+        end
+        url = target
+    end
+    return nil, nil, "too many redirects"
 end
 
 function Sync:propfind(cfg, url, depth)

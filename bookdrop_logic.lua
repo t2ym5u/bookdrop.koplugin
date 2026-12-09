@@ -99,6 +99,85 @@ function L.validServerUrl(s)
 end
 
 ---------------------------------------------------------------------------
+-- Redirects
+--
+-- LuaSocket would follow a redirect with the same request headers, Basic
+-- auth included, to whatever host the server names (and, through
+-- socket.http, without the certificate settings of the first request).
+-- Book Drop never lets it (up to 1.0.3 no redirect was followed at all) and
+-- follows a GET redirect itself, only (audit 2026-12-08):
+--   * to the same server: same host and port, same scheme, or http upgraded
+--     to https on the same host;
+--   * never from https to http (the password and the book would go in the
+--     clear).
+-- A redirect to another server is refused with a message.
+---------------------------------------------------------------------------
+
+L.MAX_REDIRECTS = 5
+
+function L.isRedirect(code)
+    return code == 301 or code == 302 or code == 303 or code == 307 or code == 308
+end
+
+-- scheme (lowercase), host (lowercase), port (number), path-and-query; nil
+-- when `url` is not an absolute http(s) URL.
+function L.splitUrl(url)
+    if type(url) ~= "string" then return nil end
+    local scheme, authority, rest = url:match("^([%a][%w+.-]*)://([^/?#]*)(.*)$")
+    if not scheme then return nil end
+    scheme = scheme:lower()
+    if scheme ~= "http" and scheme ~= "https" then return nil end
+    if authority:find("@", 1, true) then return nil end
+    local host, port = authority:match("^%[([^%]]+)%]:?(%d*)$")
+    if not host then host, port = authority:match("^([^:]+):?(%d*)$") end
+    if not host or host == "" then return nil end
+    port = tonumber(port) or (scheme == "https" and 443 or 80)
+    rest = rest:gsub("#.*$", "")
+    if rest == "" or rest:sub(1, 1) ~= "/" then rest = "/" .. rest end
+    return scheme, host:lower(), port, rest
+end
+
+-- Where a redirect from `from` to `location` goes: an absolute URL, or nil
+-- and "downgrade" (https to http) or "bad" (no usable address).
+function L.redirectTarget(from, location)
+    if type(location) ~= "string" then return nil, "bad" end
+    location = location:gsub("%s", "")
+    if location == "" then return nil, "bad" end
+    local fs, fh, fp, fpath = L.splitUrl(from)
+    if not fs then return nil, "bad" end
+    local to
+    if location:match("^[%a][%w+.-]*://") then
+        to = location
+    elseif location:sub(1, 2) == "//" then
+        to = fs .. ":" .. location
+    else
+        local default = (fs == "https" and 443 or 80)
+        local base = fs .. "://" .. ((fh:find(":", 1, true) and "[" .. fh .. "]") or fh)
+            .. (fp ~= default and (":" .. fp) or "")
+        if location:sub(1, 1) == "/" then
+            to = base .. location
+        else
+            local dir = fpath:gsub("[?].*$", ""):match("^(.*/)") or "/"
+            to = base .. dir .. location
+        end
+    end
+    local ts = L.splitUrl(to)
+    if not ts then return nil, "bad" end
+    if fs == "https" and ts ~= "https" then return nil, "downgrade" end
+    return to
+end
+
+-- Is `to` the same server as `from` (the only redirects followed)?
+function L.sameServer(from, to)
+    local fs, fh, fp = L.splitUrl(from)
+    local ts, th, tp = L.splitUrl(to)
+    if not fs or not ts or fh ~= th then return false end
+    if fs == ts then return fp == tp end
+    -- http upgraded to https on the same host: the default ports differ
+    return fs == "http" and ts == "https" and (tp == 443 or tp == fp)
+end
+
+---------------------------------------------------------------------------
 -- PROPFIND
 ---------------------------------------------------------------------------
 
@@ -457,12 +536,20 @@ end
 function L.classifyError(code, err, what)
     if type(code) ~= "number" then
         err = tostring(err or code or "")
+        -- Sync:request's own messages, then LuaSec's and tls.lua's.
+        if err:find("redirect to http refused", 1, true) then return "redirect_downgrade" end
+        if err:find("redirect", 1, true) then return "redirect" end
+        local e = err:lower()
+        if e:find("pinned certificate", 1, true) then return "tls_pin" end
+        if e:find("hostname does not match", 1, true) then return "tls_host" end
+        if e:find("cannot check host names", 1, true) then return "tls_unchecked" end
+        if e:find("certificate", 1, true) or e:find("verify", 1, true) then return "tls" end
         if err:find("timeout") then return "timeout" end
         if err:find("host not found") or err:find("nodename") or err:find("resolve") then
             return "dns"
         end
         if err:find("refused") then return "refused" end
-        if err:find("certificate") or err:find("ssl") or err:find("handshake") then return "tls" end
+        if err:find("ssl") or err:find("handshake") then return "tls_failed" end
         return "network"
     end
     if code == 401 then return "auth" end

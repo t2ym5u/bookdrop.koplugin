@@ -79,6 +79,9 @@ local function engine()
     if not sync_engine then
         sync_engine = lazyrequire("bookdrop_sync").new{
             http       = require("socket.http"),
+            -- https servers: certificate and host name checked (tls.lua)
+            https      = require("ssl.https"),
+            tls        = lazyrequire("tls"),
             ltn12      = require("ltn12"),
             mime       = require("mime"),
             lfs        = require("libs/libkoreader-lfs"),
@@ -110,6 +113,8 @@ local function config()
         dest_dir = s:readSetting("dest_dir") or defaultDest(),
         types    = s:readSetting("types") or L.DEFAULT_TYPES,
         auto     = s:readSetting("auto") ~= false,
+        -- The server certificate the owner chose to trust, if any (tls.lua).
+        trusted_cert = s:readSetting("trusted_cert"),
     }
 end
 
@@ -168,7 +173,13 @@ local function errorText(key, code, detail)
         timeout = _("The server did not answer in time."),
         dns = _("Server not found. Check the address and your network connection."),
         refused = _("Connection refused. Check the server address."),
-        tls = _("Secure connection failed (certificate or TLS error)."),
+        tls = _("Secure connection refused: the server's certificate could not be checked. Check the reader's date and time, then try again."),
+        tls_failed = _("Secure connection failed (certificate or TLS error)."),
+        tls_host = _("Secure connection refused: the server is not the one expected. Another network may be answering in its place."),
+        tls_unchecked = _("Secure connections cannot be checked on this KOReader version."),
+        tls_pin = _("The server's certificate changed since you chose to trust it: connection refused."),
+        redirect_downgrade = _("The server sent the request on to an address that is not secure (http://). Book Drop refused, so that your password and books are not sent unencrypted."),
+        redirect = _("The server sent the request on to an address Book Drop cannot use. Check the server address."),
         unconfigured = _("Set up the server first."),
     }
     if texts[key] then return texts[key] end
@@ -382,9 +393,76 @@ function BookDrop:openFolder()
     end
 end
 
+-- A certificate that cannot be checked (self-signed, a server reached by
+-- its IP address...) is refused. For such a failure, shown to the owner,
+-- the dialog offers to trust that server's certificate.
+local function trustable(r)
+    return not r.ok and (r.error == "tls" or r.error == "tls_host")
+        and L.splitUrl(config().server) == "https"
+end
+
+function BookDrop:showError(text, r)
+    if trustable(r) then
+        UIManager:show(ConfirmBox:new{
+            text        = text,
+            icon        = "notice-warning",
+            ok_text     = _("Trust this server…"),
+            cancel_text = _("Close"),
+            ok_callback = function() self:offerTrust() end,
+        })
+    else
+        UIManager:show(InfoMessage:new{ text = text, icon = "notice-warning" })
+    end
+end
+
+-- Shows the server's certificate fingerprint and, if the owner confirms,
+-- trusts that certificate (and only it) for that server.
+function BookDrop:offerTrust()
+    local NetworkMgr = require("ui/network/manager")
+    NetworkMgr:runWhenOnline(function()
+        local server = config().server
+        local host, fp = lazyrequire("tls").probe(require("ssl.https"), server)
+        if not host then
+            UIManager:show(InfoMessage:new{
+                text = T(_("Could not read the server's certificate: %1"), tostring(fp)) })
+            return
+        end
+        UIManager:show(ConfirmBox:new{
+            text = T(_("Trust the certificate of %1?\n\nSHA-256 fingerprint:\n%2\n\nOnly do this for a server of your own, after checking that this fingerprint is its certificate's. Book Drop will then accept this certificate only, for this server only, and refuse the connection again if it changes."),
+                host, fp),
+            ok_text     = _("Trust"),
+            cancel_text = _("Cancel"),
+            ok_callback = function()
+                local s = S()
+                s:saveSetting("trusted_cert", { host = host, sha256 = fp })
+                s:delSetting("auto_paused")
+                s:flush()
+                UIManager:show(InfoMessage:new{ text = _("This server's certificate is now trusted."), timeout = 3 })
+            end,
+        })
+    end)
+end
+
+function BookDrop:forgetTrust(touchmenu)
+    UIManager:show(ConfirmBox:new{
+        text        = _("Stop trusting this server's certificate? Connections will be refused again unless its certificate can be checked."),
+        ok_text     = _("Stop trusting"),
+        cancel_text = _("Cancel"),
+        ok_callback = function()
+            S():delSetting("trusted_cert")
+            S():flush()
+            if touchmenu then touchmenu:updateItems() end
+        end,
+    })
+end
+
 function BookDrop:report(res, manual, cfg)
     local n = #(res.downloaded or {})
     if n > 0 then self:refreshBrowser(cfg.dest_dir) end
+    if manual and not res.ok then
+        self:showError(summaryText(res), res)
+        return
+    end
     if manual then
         if n > 0 then
             UIManager:show(ConfirmBox:new{
@@ -446,6 +524,11 @@ function BookDrop:editServer(touchmenu)
                 end
                 local folder = L.trim(f[4] or ""):gsub("^/+", ""):gsub("/+$", "")
                 local s = S()
+                -- A trusted certificate belongs to one server.
+                local pin = s:readSetting("trusted_cert")
+                if pin and lazyrequire("tls").httpsServerHost(server) ~= pin.host then
+                    s:delSetting("trusted_cert")
+                end
                 s:saveSetting("server", server)
                 s:saveSetting("username", L.trim(f[2] or ""))
                 s:saveSetting("password", L.trim(f[3] or ""))
@@ -534,6 +617,7 @@ function BookDrop:testConnection()
             end
         else
             text = errorText(r.error, r.code, r.detail)
+            return self:showError(text, r)
         end
         UIManager:show(InfoMessage:new{
             text = text, icon = r.ok and "notice-info" or "notice-warning" })
@@ -682,6 +766,17 @@ function BookDrop:addToMainMenu(menu_items)
                 enabled_func = isConfigured,
                 keep_menu_open = true,
                 callback = function() self:testConnection() end,
+            },
+            {
+                text_func = function()
+                    local pin = config().trusted_cert
+                    return pin and T(_("Trusted certificate: %1"), pin.host)
+                        or _("Trusted certificate: none")
+                end,
+                enabled_func = function() return config().trusted_cert ~= nil end,
+                keep_menu_open = true,
+                callback = function(touchmenu) self:forgetTrust(touchmenu) end,
+                help_text = _("A server whose certificate cannot be checked (self-signed, reached by its IP address) is refused. After a refused connection, Book Drop offers to trust that server's certificate; this entry stops trusting it."),
             },
             {
                 text_func = function()

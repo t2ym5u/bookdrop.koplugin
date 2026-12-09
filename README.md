@@ -76,6 +76,19 @@ Any WebDAV server works: use the address of the WebDAV root (or of any
 folder you can write to) and the drop folder name relative to it. Nested
 names such as `Books/Inbox` are fine.
 
+### Secure connections and your own server
+
+An `https://` server must have a certificate KOReader can check (its CA
+list, and the server's name in the certificate). One that cannot be
+checked — self-signed, or reached by its IP address, as many home servers
+are — is refused. After such a refusal (**Check now** or **Test
+connection**), Book Drop offers **Trust this server…**: it shows the
+certificate's SHA-256 fingerprint; compare it with your server's, then
+confirm. From then on that exact certificate is accepted for that server
+only; if it changes, the connection is refused again. **Trusted
+certificate** in the menu stops trusting it. Plain `http://` servers work as
+before, unencrypted.
+
 ## How a check works
 
 1. List the drop folder (`PROPFIND`, depth 1). If it does not exist, create
